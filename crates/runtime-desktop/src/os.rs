@@ -948,6 +948,7 @@ mod linux {
       };
 
       type Connect = unsafe extern "C" fn(*const c_char, *mut c_int) -> *mut c_void;
+      type Disconnect = unsafe extern "C" fn(*mut c_void);
       type HasError = unsafe extern "C" fn(*mut c_void) -> c_int;
       type GetSetup = unsafe extern "C" fn(*mut c_void) -> *const c_void;
       type RootsIterator = unsafe extern "C" fn(*const c_void) -> ScreenIter;
@@ -972,6 +973,7 @@ mod linux {
       /// The libxcb calls this needs, all from the copy Discord loaded.
       struct Xcb {
          connect:         Connect,
+         disconnect:      Disconnect,
          has_error:       HasError,
          get_setup:       GetSetup,
          roots:           RootsIterator,
@@ -1039,6 +1041,7 @@ mod linux {
             unsafe {
                Some(Xcb {
                   connect:         sym(lib, c"xcb_connect")?,
+                  disconnect:      sym(lib, c"xcb_disconnect")?,
                   has_error:       sym(lib, c"xcb_connection_has_error")?,
                   get_setup:       sym(lib, c"xcb_get_setup")?,
                   roots:           sym(lib, c"xcb_setup_roots_iterator")?,
@@ -1109,40 +1112,50 @@ mod linux {
          // SAFETY: a null name reads `DISPLAY`, and `screen` is an out
          // pointer.
          let conn = unsafe { (xcb.connect)(std::ptr::null(), &raw mut screen) };
-         // SAFETY: xcb returns a connection object even when it failed.
-         if conn.is_null() || unsafe { (xcb.has_error)(conn) } != 0 {
+         if conn.is_null() {
             return None;
          }
-         // SAFETY: the setup and its screens live as long as `conn`, and the
-         // iterator stops at the last screen.
-         let root = unsafe {
-            let mut iter = (xcb.roots)((xcb.get_setup)(conn));
-            for _ in 0..screen {
-               if iter.rem <= 1 {
-                  break;
-               }
-               (xcb.screen_next)(&raw mut iter);
+         let display = (|| {
+            // SAFETY: xcb returns a connection object even when it failed.
+            if unsafe { (xcb.has_error)(conn) } != 0 {
+               return None;
             }
-            // `xcb_screen_t` opens with its root window.
-            (!iter.data.is_null()).then(|| iter.data.read())?
-         };
-         let atom = |name: &CStr| {
-            let bytes = name.to_bytes();
-            // SAFETY: `name` holds `bytes.len()` bytes.
-            let cookie = unsafe {
-               (xcb.intern_atom)(conn, 0, u16::try_from(bytes.len()).ok()?, name.as_ptr())
+            // SAFETY: the setup and its screens live as long as `conn`, and the
+            // iterator stops at the last screen.
+            let root = unsafe {
+               let mut iter = (xcb.roots)((xcb.get_setup)(conn));
+               for _ in 0..screen {
+                  if iter.rem <= 1 {
+                     break;
+                  }
+                  (xcb.screen_next)(&raw mut iter);
+               }
+               // `xcb_screen_t` opens with its root window.
+               (!iter.data.is_null()).then(|| iter.data.read())?
             };
-            // SAFETY: an intern-atom reply holds its atom at 8.
-            reply(xcb.atom_reply, conn, cookie, |got| unsafe {
-               got.add(8).cast::<u32>().read_unaligned()
+            let atom = |name: &CStr| {
+               let bytes = name.to_bytes();
+               // SAFETY: `name` holds `bytes.len()` bytes.
+               let cookie = unsafe {
+                  (xcb.intern_atom)(conn, 0, u16::try_from(bytes.len()).ok()?, name.as_ptr())
+               };
+               // SAFETY: an intern-atom reply holds its atom at 8.
+               reply(xcb.atom_reply, conn, cookie, |got| unsafe {
+                  got.add(8).cast::<u32>().read_unaligned()
+               })
+            };
+            Some(Display {
+               conn,
+               root,
+               pid_atom: atom(c"_NET_WM_PID")?,
+               client_list: atom(c"_NET_CLIENT_LIST")?,
             })
-         };
-         Some(Display {
-            conn,
-            root,
-            pid_atom: atom(c"_NET_WM_PID")?,
-            client_list: atom(c"_NET_CLIENT_LIST")?,
-         })
+         })();
+         if display.is_none() {
+            // SAFETY: `conn` was returned by xcb_connect and is not retained.
+            unsafe { (xcb.disconnect)(conn) };
+         }
+         display
       }
 
       /// This process's windows: the root's children and the window manager's

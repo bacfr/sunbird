@@ -301,19 +301,21 @@ unsafe extern "C" fn rendered(
          },
          Some(Searched::Text(text)) => {
             if let Some(&orig) = SEARCH.get() {
-               // ponytail: leaks the text once per provider change, since the
-               // task reads it after this returns and a capacity of 0 never
-               // frees it.
-               let text = Box::leak(text);
-               let mut query = RawString {
-                  capacity: 0,
-                  bytes:    text.as_ptr(),
-                  len:      text.len(),
-               };
-               // SAFETY: the render's own `&mut GifPicker` and `Context`, and
-               // a `String` that borrows leaked bytes, which dropping it
-               // never frees.
-               unsafe { orig(picker, &raw mut query, cx) };
+               if let Some(bytes) = crate::gpui::host_alloc(text.len(), 1).filter(|p| !p.is_null()) {
+                  // SAFETY: the host allocation holds `text.len()` bytes and is
+                  // independent of `text`.
+                  unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), bytes, text.len()) };
+                  let mut query = RawString {
+                     capacity: text.len(),
+                     bytes,
+                     len:      text.len(),
+                  };
+                  // SAFETY: the search takes this String and frees its bytes
+                  // with the same host allocator after its task finishes.
+                  unsafe { orig(picker, &raw mut query, cx) };
+               } else {
+                  log::warn!("gif picker: cannot allocate a search for the new provider");
+               }
             }
          },
          None => {},
